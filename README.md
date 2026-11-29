@@ -4,6 +4,22 @@ Experimental AmigaOS graphics demos and prototypes.
 
 This repository started as an Amiga “Minecraft-style” block rendering experiment, then grew into a collection of small graphics tests, 3D projection demos, Christmas tree demos, and early networking/libcurl experiments.
 
+## Maintained builds
+
+Run `make` to build **ChristmasTree** and **SpinningCube** with the
+pinned Amiga GCC toolchain. Both target AmigaOS 3.x.
+
+- **ChristmasTree** is a movable, resizable Workbench widget with animated
+  snow and lights. Double-click its icon or run it from the Shell. Press
+  Space to pause, Esc to close, or use its close gadget. It uses available
+  Workbench pens, so colours vary with the public screen palette.
+- **SpinningCube** opens a private low-res screen with a Copper gradient.
+  It uses integer projection, orders faces by depth, and redraws without
+  waiting for key input. Press Esc to exit.
+
+Both tools support the Shell argument `SMOKE`, which runs a short animation
+and returns to the desktop. The other source files remain as experiments.
+
 ## Status
 
 Prototype / preservation state.
@@ -37,7 +53,7 @@ Workbench/window and graphics demos for animated or decorative Christmas tree pr
 
 Files:
 
-- `xmastree.c`
+- `xmastree.c` (maintained widget)
 - `xmastreev2.c`
 - `christmas_tree.c`
 - `3dxmastree.c`
@@ -54,6 +70,7 @@ Files:
 
 ```bash
 m68k-amigaos-gcc -m68020 -O2 -noixemul src/AmigaCraft.c -o AmigaCraft -lamiga -lm
+```
 
 Notes
 
