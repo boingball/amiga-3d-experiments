@@ -1,176 +1,150 @@
-#include <exec/types.h>
-#include <graphics/gfx.h>
+/* Animated Christmas widget. Only its own Intuition window is painted. */
+#include <devices/timer.h>
+#include <dos/dos.h>
+#include <exec/memory.h>
+#include <graphics/gfxbase.h>
 #include <intuition/intuition.h>
 #include <proto/exec.h>
-#include <proto/intuition.h>
 #include <proto/graphics.h>
-#include <proto/dos.h>
-#include <stdlib.h>
-#include <time.h>
+#include <proto/intuition.h>
+#include <stdio.h>
+#include <string.h>
 
-#define TREE_HEIGHT 200
-#define TREE_WIDTH 150
-#define TREE_LEVELS 5
-#define LIGHT_COUNT 20
+struct GfxBase *GfxBase;
+struct IntuitionBase *IntuitionBase;
 
-struct Light {
-    int x, y;
-    UBYTE color;
-    BOOL on;
+enum { NIGHT, GREEN, SHADE, TRUNK, GOLD, RED, ICE, WHITE, PENS };
+static const ULONG colours[PENS][3]={
+ {0x09090909,0x17171717,0x28282828},{0x20202020,0x93939393,0x63636363},
+ {0x14141414,0x53535353,0x48484848},{0x83838383,0x53535353,0x33333333},
+ {0xffffffff,0xcfcfcfcf,0x61616161},{0xe2e2e2e2,0x58585858,0x59595959},
+ {0x74747474,0xc9c9c9c9,0xf0f0f0f0},{0xefefefef,0xf8f8f8f8,0xffffffff}
 };
+static struct Window *window;
+static struct MsgPort *timer_port;
+static struct timerequest *timer;
+static struct BitMap *frame;
+static struct RastPort scratch;
+static LONG pen[PENS];
+static int width,height,timer_open,timer_pending;
 
-struct Light lights[LIGHT_COUNT];
-
-// Fill a triangle using horizontal scanlines
-void fillTriangle(struct RastPort *rp, int x1, int y1, int x2, int y2, int x3, int y3, UBYTE color, int width, int height) {
-    // Sort vertices by y-coordinate (y1 <= y2 <= y3)
-    if (y2 < y1) { int temp = y1; y1 = y2; y2 = temp; temp = x1; x1 = x2; x2 = temp; }
-    if (y3 < y1) { int temp = y1; y1 = y3; y3 = temp; temp = x1; x1 = x3; x3 = temp; }
-    if (y3 < y2) { int temp = y2; y2 = y3; y3 = temp; temp = x2; x2 = x3; x3 = temp; }
-
-    SetAPen(rp, color);
-
-    // Draw the triangle line by line
-    for (int y = y1; y <= y3; y++) {
-        if (y < 0 || y >= height) continue; // Ensure y is within bounds
-        int xStart = x1, xEnd = x1;
-
-        if (y <= y2 && y2 != y1) {
-            xStart = x1 + (x2 - x1) * (y - y1) / (y2 - y1);
-        } else if (y2 != y3) {
-            xStart = x2 + (x3 - x2) * (y - y2) / (y3 - y2);
-        }
-
-        xEnd = x1 + (x3 - x1) * (y - y1) / (y3 - y1);
-
-        if (xStart > xEnd) { int temp = xStart; xStart = xEnd; xEnd = temp; }
-        if (xStart < 0) xStart = 0;
-        if (xEnd >= width) xEnd = width - 1;
-
-        RectFill(rp, xStart, y, xEnd, y);
-    }
+static void rect(struct RastPort *rp,int x,int y,int w,int h,int colour){
+ if(w<=0||h<=0)return;
+ SetAPen(rp,pen[colour]>=0?pen[colour]:(colour==NIGHT?0:1));RectFill(rp,x,y,x+w-1,y+h-1);
 }
-
-// Draw the tree shape
-void drawTree(struct RastPort *rp, int windowWidth, int windowHeight) {
-    SetAPen(rp, 2); // Green for the tree
-    for (int level = 0; level < TREE_LEVELS; level++) {
-        int topX = windowWidth / 2;
-        int topY = (windowHeight - TREE_HEIGHT) + (TREE_HEIGHT / TREE_LEVELS) * level;
-        int baseWidth = TREE_WIDTH - (TREE_WIDTH / TREE_LEVELS) * level;
-        int baseHeight = topY + (TREE_HEIGHT / TREE_LEVELS);
-
-        fillTriangle(rp,
-                     topX, topY,                  // Top point
-                     topX - baseWidth / 2, baseHeight, // Left point
-                     topX + baseWidth / 2, baseHeight, // Right point
-                     2, windowWidth, windowHeight); // Green color
-    }
-
-    // Draw the tree trunk
-    SetAPen(rp, 3); // Brown for the trunk
-    int trunkX1 = windowWidth / 2 - 10;
-    int trunkX2 = windowWidth / 2 + 10;
-    int trunkY1 = windowHeight - 20;
-    int trunkY2 = windowHeight;
-    if (trunkX1 < 0) trunkX1 = 0;
-    if (trunkX2 >= windowWidth) trunkX2 = windowWidth - 1;
-    if (trunkY1 < 0) trunkY1 = 0;
-    if (trunkY2 >= windowHeight) trunkY2 = windowHeight - 1;
-
-    RectFill(rp, trunkX1, trunkY1, trunkX2, trunkY2);
+static int resize_frame(int w,int h){
+ if(frame&&w==width&&h==height)return 1;
+ if(frame){WaitBlit();FreeBitMap(frame);frame=NULL;}
+ width=w;height=h;
+ frame=AllocBitMap(w,h,GetBitMapAttr(window->WScreen->RastPort.BitMap,BMA_DEPTH),
+                   BMF_CLEAR,window->WScreen->RastPort.BitMap);
+ scratch.BitMap=frame;
+ return frame!=NULL;
 }
-
-// Initialize the lights on the tree
-void initLights(int windowWidth, int windowHeight) {
-    srand(time(NULL));
-    for (int i = 0; i < LIGHT_COUNT; i++) {
-        lights[i].x = windowWidth / 2 + (rand() % TREE_WIDTH) - TREE_WIDTH / 2;
-        lights[i].y = (windowHeight - TREE_HEIGHT) + (rand() % TREE_HEIGHT);
-        lights[i].color = 4 + (rand() % 4); // Random bright colors
-        lights[i].on = rand() % 2; // Random initial state
-    }
+static void paint(unsigned tick){
+ int w=window->Width-window->BorderLeft-window->BorderRight;
+ int h=window->Height-window->BorderTop-window->BorderBottom;
+ int centre=w/2,tree=h-40,spread=w*3/8;
+ if(tree<20||w<32)return;
+ if(spread>tree/2)spread=tree/2;
+ int buffered=resize_frame(w,h);
+ struct RastPort *rp=buffered?&scratch:window->RPort;
+ int ox=buffered?0:window->BorderLeft,oy=buffered?0:window->BorderTop;
+ rect(rp,ox,oy,w,h,NIGHT);
+ /* Slow snow drift. Positions are fixed by index and animation time. */
+ for(unsigned i=0;i<28;i++){
+  int x=3+(i*67+tick/(2+i%3))%(w-6),y=2+(i*43+tick*(1+i%2))%(h-18);
+  rect(rp,ox+x,oy+y,1+(i%7==0),1,i%3?ICE:WHITE);
+ }
+ rect(rp,ox,oy+h-12,w,12,ICE);rect(rp,ox,oy+h-9,w,9,WHITE);
+ rect(rp,ox+centre-5,oy+h-30,11,20,TRUNK);
+ for(int tier=0;tier<4;tier++){
+  int top=15+tier*tree/6,rows=tree*(3+tier)/9,half=spread*(3+tier)/6;
+  for(int y=0;y<rows&&top+y<h-16;y++){
+   int side=y*half/rows;
+   rect(rp,ox+centre-side,oy+top+y,2*side+1,1,y>=rows-3?SHADE:GREEN);
+  }
+ }
+ for(unsigned i=0;i<18;i++){
+  int tier=i%4,rows=tree*(3+tier)/9,half=spread*(3+tier)/6;
+  int row=rows*(4+(i*7)%5)/10,room=row*half/rows;
+  int x=centre+(int)((i*29)%(2*room+1))-room,y=15+tier*tree/6+row;
+  if(y<h-18&&room>2)rect(rp,ox+x,oy+y,3,2,((tick+i*3)%8)<4?GOLD+(i%3):SHADE);
+ }
+ rect(rp,ox+centre-1,oy+5,3,13,GOLD);
+ rect(rp,ox+centre-5,oy+10,11,3,GOLD);
+ rect(rp,ox+centre,oy+11,1,1,WHITE);
+ if(buffered){
+  BltBitMapRastPort(frame,0,0,window->RPort,window->BorderLeft,window->BorderTop,w,h,0xc0);
+  WaitBlit();
+ }
 }
-
-// Draw the flashing lights
-void drawLights(struct RastPort *rp) {
-    for (int i = 0; i < LIGHT_COUNT; i++) {
-        if (lights[i].on) {
-            SetAPen(rp, lights[i].color);
-            RectFill(rp, lights[i].x - 2, lights[i].y - 2, lights[i].x + 2, lights[i].y + 2);
-        }
-    }
+static void request_tick(void){
+ timer->tr_node.io_Command=TR_ADDREQUEST;
+ timer->tr_time.tv_secs=0;timer->tr_time.tv_micro=160000;
+ SendIO((struct IORequest *)timer);timer_pending=1;
 }
-
-// Toggle the lights on and off
-void toggleLights() {
-    for (int i = 0; i < LIGHT_COUNT; i++) {
-        lights[i].on = !lights[i].on;
-    }
+static void cleanup(void){
+ if(timer_pending){
+  if(!CheckIO((struct IORequest *)timer))AbortIO((struct IORequest *)timer);
+  WaitIO((struct IORequest *)timer);
+ }
+ if(timer_open)CloseDevice((struct IORequest *)timer);
+ if(timer)DeleteIORequest((struct IORequest *)timer);
+ if(timer_port)DeleteMsgPort(timer_port);
+ if(frame){WaitBlit();FreeBitMap(frame);}
+ if(window){
+  struct ColorMap *map=window->WScreen->ViewPort.ColorMap;
+  for(int i=PENS-1;i>=0;i--)if(pen[i]>=0)ReleasePen(map,pen[i]);
+  CloseWindow(window);
+ }
+ if(GfxBase)CloseLibrary((struct Library *)GfxBase);
+ if(IntuitionBase)CloseLibrary((struct Library *)IntuitionBase);
 }
-
-int main() {
-    struct Window *window;
-    struct RastPort *rp;
-
-    // Open a window on the Workbench desktop
-    window = OpenWindowTags(NULL,
-        WA_Left, 100,
-        WA_Top, 50,
-        WA_Width, 320,
-        WA_Height, 256,
-        WA_Title, (ULONG)"Amiga Christmas Tree",
-        WA_Flags, WFLG_NOCAREREFRESH | WFLG_SIMPLE_REFRESH,
-        WA_IDCMP, IDCMP_RAWKEY | IDCMP_CLOSEWINDOW,
-        TAG_END);
-
-    if (!window) {
-        return 1; // Exit if the window cannot be opened
-    }
-
-    rp = window->RPort;
-
-    int windowWidth = window->Width;
-    int windowHeight = window->Height;
-
-    // Set up color palette
-    SetRGB4(&window->WScreen->ViewPort, 2, 0, 15, 0); // Green
-    SetRGB4(&window->WScreen->ViewPort, 3, 8, 4, 0);  // Brown
-    SetRGB4(&window->WScreen->ViewPort, 4, 15, 0, 0); // Red
-    SetRGB4(&window->WScreen->ViewPort, 5, 15, 15, 0); // Yellow
-    SetRGB4(&window->WScreen->ViewPort, 6, 0, 0, 15); // Blue
-    SetRGB4(&window->WScreen->ViewPort, 7, 0, 15, 15); // Cyan
-
-    // Initialize the lights
-    initLights(windowWidth, windowHeight);
-
-    BOOL running = TRUE;
-    while (running) {
-        // Clear the window background
-        SetAPen(rp, 0); // Black background (transparent in some themes)
-        RectFill(rp, 0, 0, windowWidth - 1, windowHeight - 1);
-
-        // Draw the tree and lights
-        drawTree(rp, windowWidth, windowHeight);
-        drawLights(rp);
-
-        // Toggle the lights every frame
-        toggleLights();
-
-        // Handle events
-        WaitTOF(); // Delay for smooth animation
-        WaitPort(window->UserPort);
-        struct IntuiMessage *msg;
-        while ((msg = (struct IntuiMessage *) GetMsg(window->UserPort)) != NULL) {
-            if (msg->Class == IDCMP_CLOSEWINDOW || (msg->Class == IDCMP_RAWKEY && msg->Code == 0x45)) {
-                running = FALSE;
-            }
-            ReplyMsg((struct Message *) msg);
-        }
-    }
-
-    // Clean up
-    CloseWindow(window);
-
-    return 0;
+int main(int argc,char **argv){
+ int smoke=argc>1&&!strcmp(argv[1],"SMOKE"),running=1,paused=0;
+ unsigned tick=0;
+ for(int i=0;i<PENS;i++)pen[i]=-1;
+ GfxBase=(struct GfxBase *)OpenLibrary("graphics.library",39);
+ IntuitionBase=(struct IntuitionBase *)OpenLibrary("intuition.library",39);
+ if(!GfxBase||!IntuitionBase)goto failed;
+ window=OpenWindowTags(NULL,WA_Width,192,WA_Height,210,WA_MinWidth,115,WA_MinHeight,115,
+   WA_MaxWidth,320,WA_MaxHeight,360,WA_Title,(ULONG)"Christmas Tree",
+   WA_DragBar,TRUE,WA_DepthGadget,TRUE,WA_CloseGadget,TRUE,WA_SizeGadget,TRUE,
+   WA_SimpleRefresh,TRUE,WA_Activate,TRUE,
+   WA_IDCMP,IDCMP_CLOSEWINDOW|IDCMP_NEWSIZE|IDCMP_REFRESHWINDOW|IDCMP_RAWKEY,TAG_DONE);
+ if(!window)goto failed;
+ for(int i=0;i<PENS;i++){
+  pen[i]=ObtainBestPen(window->WScreen->ViewPort.ColorMap,colours[i][0],colours[i][1],colours[i][2],
+                      OBP_Precision,PRECISION_IMAGE,TAG_DONE);
+ }
+ InitRastPort(&scratch);
+ timer_port=CreateMsgPort();
+ if(timer_port)timer=(struct timerequest *)CreateIORequest(timer_port,sizeof(*timer));
+ if(!timer||OpenDevice(TIMERNAME,UNIT_VBLANK,(struct IORequest *)timer,0))goto failed;
+ timer_open=1;paint(0);request_tick();
+ ULONG window_mask=1UL<<window->UserPort->mp_SigBit,timer_mask=1UL<<timer_port->mp_SigBit;
+ while(running){
+  ULONG signals=Wait(window_mask|timer_mask|SIGBREAKF_CTRL_C);
+  if(signals&SIGBREAKF_CTRL_C)break;
+  struct IntuiMessage *msg;
+  while((msg=(struct IntuiMessage *)GetMsg(window->UserPort))){
+   ULONG class=msg->Class;UWORD code=msg->Code;
+   ReplyMsg((struct Message *)msg);
+   if(class==IDCMP_CLOSEWINDOW||(class==IDCMP_RAWKEY&&code==0x45)){running=0;break;}
+   if(class==IDCMP_RAWKEY&&code==0x40)paused=!paused;
+   if(class==IDCMP_REFRESHWINDOW){BeginRefresh(window);paint(tick);EndRefresh(window,TRUE);}
+   if(class==IDCMP_NEWSIZE)paint(tick);
+  }
+  if(running&&(signals&timer_mask)&&CheckIO((struct IORequest *)timer)){
+   WaitIO((struct IORequest *)timer);timer_pending=0;
+   if(!paused)paint(++tick);
+   if(smoke&&tick>=8)break;
+   request_tick();
+  }
+ }
+ if(smoke)printf("Christmas Tree frames=%u\n",tick);
+ cleanup();return 0;
+failed:
+ cleanup();puts("Christmas Tree needs an AmigaOS 3.x public screen and timer.device.");return 20;
 }
